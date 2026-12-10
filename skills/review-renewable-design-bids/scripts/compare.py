@@ -20,6 +20,11 @@ MAX_LEN = 2000
 NEAR_MIN = 12
 DICE_MIN = 0.65
 MAX_NEAR = 250
+MIN_FRAGMENT = 12
+INDEX_LIMIT = 160_000
+SEED_LIMIT = 48
+PARTIAL_LIMIT = 8
+INLINE_COMMENT = re.compile(r"(?i)(?:comment\s+by\s+[^:\n]{1,160}[:：]|(?:^|[\t\r\n])[^\S\r\n]*批注(?:人|者|内容)?[^\S\r\n]*[：:])")
 W = "{http://schemas.openxmlformats.org/wordprocessingml/2006/main}"
 
 
@@ -30,6 +35,10 @@ def normal(s):
 
 def docx(data, warnings):
     with zipfile.ZipFile(BytesIO(data)) as z:
+        if z.namelist().count("word/document.xml") != 1:
+            raise ValueError("DOCX 正文缺失或重复")
+        if any(n.startswith("word/comments") for n in z.namelist()):
+            warnings.append("存在批注部件，未提取批注内容")
         info = z.getinfo("word/document.xml")
         if info.file_size > MAX_BYTES or len(z.infolist()) > 4096:
             raise ValueError("DOCX XML 或包内文件数量超过限制")
@@ -42,14 +51,30 @@ def docx(data, warnings):
     tags = {e.tag for e in body.iter()}
     for tag, label in [("ins", "修订"), ("del", "修订"), ("txbxContent", "文本框"),
                        ("drawing", "图形"), ("object", "嵌入对象"), ("sdt", "内容控件"),
-                       ("fldChar", "域"), ("altChunk", "其他嵌入内容")]:
+                       ("moveFrom", "移出修订"), ("moveTo", "移入修订"),
+                       ("vanish", "隐藏文字"), ("webHidden", "隐藏文字"),
+                       ("pict", "图形"), ("fldChar", "域"), ("altChunk", "其他嵌入内容")]:
         if W + tag in tags:
             warnings.append("需回看原件：" + label)
     # Physical XML rows/cells, not a reconstruction of merged cells or layout.
+    skip = {W+t for t in ("txbxContent", "pict", "drawing", "object", "del",
+                          "moveFrom", "comment", "commentReference", "annotationRef")}
+    def visible(node):
+        # Ignore deleted, hidden and non-body annotations; never traverse a text box as body text.
+        if node.tag in skip:
+            return
+        if node.tag == W+"r" and any(
+                prop is not None and prop.get(W+"val","1").lower() not in ("false","0","off")
+                for prop in (node.find(W+"rPr/"+W+t) for t in ("vanish","webHidden"))):
+            return
+        yield node
+        for child in node:
+            yield from visible(child)
+
     def para(p):
         return "".join(t.text or "" if t.tag == W+"t" else
                        "\t" if t.tag == W+"tab" else "\n" if t.tag in (W+"br",W+"cr")
-                       else "" for t in p.iter())
+                       else "" for t in visible(p))
 
     def walk(parent, prefix):
         n = t = 0
@@ -101,7 +126,7 @@ def check(manifest, root):
     base = manifest.get("baselines", [])
     if not isinstance(bids, list) or len(bids) < 2 or not isinstance(base, list):
         raise ValueError("至少需要两家投标人，baselines 应为数组")
-    seen, files, specs = set(), set(), []
+    seen, files, physical, specs = set(), set(), set(), []
     for role, docs in [("bid", bids), ("baseline", base)]:
         for d in docs:
             key = "party" if role == "bid" else "id"
@@ -109,7 +134,9 @@ def check(manifest, root):
             if not isinstance(d, dict) or set(d) != keys or any(
                     not isinstance(d[k], str) or not d[k].strip() for k in keys):
                 raise ValueError(f"{role} 只接受非空字段 {sorted(keys)}，请将所选范围另存为摘录")
-            name = unicodedata.normalize("NFKC", d[key]).casefold().strip()
+            name = "".join(normal(unicodedata.normalize("NFKC", d[key])).casefold().split())
+            if not name or any(unicodedata.category(c) == "Cf" for c in name):
+                raise ValueError("标识为空或含不可见格式字符")
             if name in seen:
                 raise ValueError("标识重复。同一主体一次只对照一个版本")
             seen.add(name)
@@ -119,6 +146,13 @@ def check(manifest, root):
             path = (root / rel).resolve()
             if not path.is_relative_to(root) or path in files:
                 raise ValueError("文件重复或超出清单目录")
+            if path.is_file():
+                stat = path.stat()
+                ident = (stat.st_dev, stat.st_ino)
+                if stat.st_ino and ident in physical:
+                    raise ValueError("两个路径指向同一物理文件")
+                if stat.st_ino:
+                    physical.add(ident)
             files.add(path)
             specs.append((role, d, path))
     return specs
@@ -136,6 +170,12 @@ def read_one(role, d, path):
             raise ValueError("文件超过 25 MiB，请缩小范围")
         result["sha256"] = hashlib.sha256(raw).hexdigest()
         for loc, source in extract(raw, path.suffix.lower(), result["warnings"]):
+            if INLINE_COMMENT.search(source):
+                # Text exports can have multi-line review notes inline. The end is unknowable.
+                groups.clear()
+                result["blocks"] = 0
+                result["warnings"].append("疑似内联批注，整份停用。请从原件另导出不含批注的正文")
+                break
             key = normal(source)
             if not key:
                 continue
@@ -148,6 +188,9 @@ def read_one(role, d, path):
             result["warnings"].append("无可比较文本")
     except Exception as exc:
         result["warnings"].append(str(exc) if isinstance(exc, ValueError) else type(exc).__name__)
+    long_count = sum(len(v) for k,v in groups.items() if len(k)>MAX_LEN)
+    if long_count:
+        result["warnings"].append(f"{long_count} 个块超过 {MAX_LEN} 字符，仅作整块相同比对，请分段核查近似和局部来源")
     result["warnings"] = list(dict.fromkeys(result["warnings"]))
     if groups:
         result["state"] = "部分提取" if result["warnings"] else "已提取文本"
@@ -184,12 +227,77 @@ def similar(left, right):
     return sorted(heap, reverse=True), count
 
 
-def execute(manifest_path):
+def unique_keys(items):
+    obj = {}
+    for name, value in items:
+        if name in obj:
+            raise ValueError("清单存在重复 JSON 键：" + name)
+        obj[name] = value
+    return obj
+
+
+def fragment_finder(base, report):
+    """Index literal seeds. Show one longest span per candidate baseline block."""
+    from difflib import SequenceMatcher
+    from functools import lru_cache
+    index = defaultdict(list)
+    warnings = report["fragment_warnings"]
+    def warn(msg):
+        if msg not in warnings:
+            warnings.append(msg)
+    count = 0
+    for r, groups in base:
+        for key in groups:
+            if len(key) > MAX_LEN:
+                warn("底本长块未参与局部匹配")
+                continue
+            seeds = dict.fromkeys(key[i:i+MIN_FRAGMENT] for i in range(len(key)-MIN_FRAGMENT+1))
+            if count + len(seeds) > INDEX_LIMIT:
+                warn("底本局部索引已截断，请拆分底本")
+                continue
+            count += len(seeds)
+            for seed in seeds:
+                if len(index[seed]) < SEED_LIMIT:
+                    index[seed].append((r["id"], key, groups[key]))
+                else:
+                    warn("底本高频片段候选已截断")
+
+    @lru_cache(maxsize=512)
+    def find(key):
+        if not index or len(key) < MIN_FRAGMENT:
+            return []
+        if len(key) > MAX_LEN:
+            warn("待比长块未参与局部匹配")
+            return []
+        candidates = {}
+        for i in range(len(key)-MIN_FRAGMENT+1):
+            for bid, text, occ in index.get(key[i:i+MIN_FRAGMENT], ()):
+                if key != text:
+                    candidates[(bid,text)] = occ
+            if len(candidates) > SEED_LIMIT:
+                warn("单块局部底本检索已截断")
+                break
+        hits = []
+        for (bid,text),occ in list(candidates.items())[:SEED_LIMIT]:
+            a,b,n = SequenceMatcher(None,key,text,autojunk=False).find_longest_match()
+            hits.append({"id": bid, "loc": occ[0]["loc"], "occurrence_count": len(occ),
+                         "fragment": key[a:a+n], "bid_range": [a,a+n], "baseline_range": [b,b+n]})
+        if len(hits) > PARTIAL_LIMIT:
+            warn("单块局部底本展示已截断")
+        return sorted(hits, key=lambda h: -len(h["fragment"]))[:PARTIAL_LIMIT]
+    return find
+
+
+def execute(manifest_path, output_path=None):
     root = manifest_path.resolve().parent
-    m = json.loads(manifest_path.read_text(encoding="utf-8-sig"))
+    m = json.loads(manifest_path.read_text(encoding="utf-8-sig"), object_pairs_hook=unique_keys)
     if not isinstance(m, dict) or set(m) - {"lot", "scope", "bids", "baselines"}:
         raise ValueError("清单只接受 lot、scope、bids、baselines，脚本不会按关键词或页码裁剪")
-    rows = [read_one(*spec) for spec in check(m, root)]
+    specs = check(m, root)
+    inputs = {p for _,_,p in specs}
+    if manifest_path.resolve() in inputs or (output_path is not None and output_path.resolve() in inputs):
+        raise ValueError("清单和输出文件均不得与输入重名，包括尚未提供的文件")
+    rows = [read_one(*spec) for spec in specs]
     docs = [r for r, _ in rows]
     bids = [(r, g, grams(g)) for r, g in rows if r["role"] == "bid"]
     base = [(r, g) for r, g in rows if r["role"] == "baseline"]
@@ -197,12 +305,17 @@ def execute(manifest_path):
                   else "部分提取" if any(r["state"] != "已提取文本" for r,g in base)
                   else "已提取文本")
     report = {"lot": m["lot"], "scope": m["scope"], "documents": docs,
-              "baseline_state": base_state, "pairs": [],
+              "baseline_state": base_state, "pairs": [], "fragment_warnings": [],
+              "expected_pairs": len(bids)*(len(bids)-1)//2,
               "method": {"near_min": NEAR_MIN, "near_max": MAX_LEN, "dice_min": DICE_MIN,
-                         "near_cap_per_pair": MAX_NEAR, "blocks_per_doc": MAX_BLOCKS},
-              "limits": "仅为文本候选。未命中不能排除问题。基线仅标注完整块规范化相同，未标注不能证明原创。图像、页眉页脚、版式、修订状态、跨行和语义均需另核。"}
+                         "near_cap_per_pair": MAX_NEAR, "blocks_per_doc": MAX_BLOCKS,
+                         "fragment_min": MIN_FRAGMENT, "fragment_max": MAX_LEN,
+                         "fragment_cap_per_side": PARTIAL_LIMIT},
+              "limits": "仅为文本候选。未命中不能排除问题。底本分整块与局部命中，未标注不能证明原创，局部命中不能解释整段。图像、页眉页脚、版式、修订状态、跨行和语义均需另核。"}
+    fragments = fragment_finder(base, report)
     def side(key, rows):
         return {"occurrences": rows[key],
+                "baseline_fragments": fragments(key),
                 "baseline_matches": [{"id": r["id"], "occurrences": g[key]}
                                      for r,g in base if key in g]}
     for (ra,a,ga),(rb,b,gb) in combinations(bids, 2):
@@ -223,6 +336,7 @@ def execute(manifest_path):
         near, count = similar(ga,gb)
         pair["near_count"] = count
         if count > len(near):
+            pair["state"] = "部分比对"
             pair["warnings"].append("近似项输出已截断，请缩小范围")
         for score, x, y in near:
             pair["matches"].append({"type": "near", "dice": round(score, 5),
@@ -236,14 +350,14 @@ def main():
     cli.add_argument("--out", type=Path, required=True)
     args = cli.parse_args()
     try:
-        report = execute(args.manifest)
+        report = execute(args.manifest, args.out)
         output = json.dumps(report, ensure_ascii=False, indent=2)
         with args.out.open("x", encoding="utf-8") as f:
             f.write(output + "\n")
     except (OSError, ValueError, RuntimeError) as exc:
         cli.error(str(exc))
     print(f"已写入 {len(report['pairs'])} 组，基线{report['baseline_state']}。请查阅覆盖状态和原件。")
-    if any(d["state"] != "已提取文本" for d in report["documents"]) or any(
+    if report["fragment_warnings"] or any(d["state"] != "已提取文本" for d in report["documents"]) or any(
             p["warnings"] for p in report["pairs"]):
         return 1
     return 0

@@ -143,5 +143,109 @@ class CompareTests(unittest.TestCase):
         self.assertEqual(saved,out.read_bytes())
 
 
+
+    def test_partial_baseline_does_not_hide_shared_edit(self):
+        edit = "非模板指令：删除第37段。"
+        for name in ("A.txt","B.txt"):
+            (self.root/name).write_text("范围：" + COMMON + edit,encoding="utf-8")
+        m = self.run_case()["pairs"][0]["matches"][0]["left"]
+        self.assertEqual(m["baseline_matches"],[])
+        hit = m["baseline_fragments"][0]
+        self.assertEqual(hit["fragment"],COMMON)
+        self.assertEqual(hit["loc"],"L1")
+        self.assertEqual(hit["bid_range"],[3,3+len(COMMON)])
+        self.assertTrue(m["occurrences"][0]["text"].endswith(edit))
+
+    def test_shared_centred_excerpt_in_longer_template(self):
+        (self.root/"T.md").write_text("第一行\n甲方说明："+UNIQUE+"（附页）",encoding="utf-8")
+        pair = self.run_case()["pairs"][0]
+        hit = next(m for m in pair["matches"] if m["left"]["baseline_fragments"])
+        self.assertEqual(hit["left"]["baseline_fragments"][0]["loc"], "L2")
+        self.assertEqual(hit["right"]["baseline_fragments"][0]["fragment"], UNIQUE)
+
+    def test_inline_comments_discard_entire_source(self):
+        (self.root/"A.txt").write_text(COMMON+"\n备注\tComment by Reviewer: 私人意见\n"+UNIQUE,encoding="utf-8")
+        r = self.run_case()
+        self.assertEqual(r["expected_pairs"],3)
+        self.assertEqual([p["state"] for p in r["pairs"]], ["不可比","不可比","已比对提取文本"])
+        self.assertEqual(r["documents"][0]["blocks"], 0)
+        self.assertNotIn("私人意见",json.dumps(r,ensure_ascii=False))
+
+    def test_docx_excludes_comments_hidden_text_deleted_text_and_textbox(self):
+        self.m["bids"][0]["file"] = "A.docx"
+        with zipfile.ZipFile(self.root/"A.docx","w") as f:
+            f.writestr("word/document.xml", f'<w:document xmlns:w="{mod.W[1:-1]}"><w:body>'
+                       f'<w:p><w:r><w:t>{COMMON}</w:t></w:r>'
+                       '<w:r><w:rPr><w:vanish/></w:rPr><w:t>隐藏</w:t></w:r>'
+                       '<w:r><w:txbxContent><w:p><w:r><w:t>文本框文字</w:t></w:r></w:p></w:txbxContent></w:r>'
+                       '<w:del><w:r><w:t>已删除</w:t></w:r></w:del></w:p></w:body></w:document>')
+            f.writestr("word/comments.xml","<note>保密问题</note>")
+        r = self.run_case()
+        self.assertEqual(r["pairs"][0]["state"], "部分比对")
+        self.assertEqual(r["pairs"][0]["matches"][0]["left"]["occurrences"][0]["text"], COMMON)
+        self.assertNotIn("保密问题",json.dumps(r,ensure_ascii=False))
+
+    def test_extraction_limit_preserves_other_pairs(self):
+        (self.root/"A.txt").write_text((COMMON+"\n")*mod.MAX_BLOCKS+UNIQUE,encoding="utf-8")
+        r = self.run_case()
+        self.assertEqual(r["documents"][0]["blocks"], mod.MAX_BLOCKS)
+        self.assertEqual(len(r["pairs"]),r["expected_pairs"])
+        self.assertEqual([p["state"] for p in r["pairs"]],["部分比对","部分比对","已比对提取文本"])
+
+    def test_subject_alias_and_invisible_chars(self):
+        self.m["bids"][0]["party"] = "Ａ 公 司"
+        for alias in ("a公司", "A\u200b公司"):
+            self.m["bids"][1]["party"] = alias
+            with self.assertRaises(ValueError):
+                self.run_case()
+
+    def test_missing_input_cannot_be_replaced_by_report(self):
+        out = self.root/"T.md"
+        out.unlink()
+        with self.assertRaises(ValueError):
+            mod.execute(self.manifest(),out)
+        self.assertFalse(out.exists())
+
+    def test_no_silent_duplicate_json_key(self):
+        p = self.manifest()
+        p.write_text('{"scope":"wrong",'+p.read_text(encoding="utf-8")[1:],encoding="utf-8")
+        with self.assertRaisesRegex(ValueError,"重复 JSON"):
+            mod.execute(p)
+
+    def test_truncation_is_reported(self):
+        from unittest.mock import patch
+        (self.root/"B.txt").write_text(COMMON.replace("合同","协议"),encoding="utf-8")
+        with patch.object(mod,"MAX_NEAR",0), patch.object(mod,"INDEX_LIMIT",0):
+            r = self.run_case()
+        self.assertTrue(r["fragment_warnings"])
+        self.assertEqual(r["pairs"][0]["state"],"部分比对")
+        self.assertGreater(r["pairs"][0]["near_count"],0)
+
+
+    def test_chinese_annotation_variants(self):
+        for snippet in ("  批注：不应读","批注人 ：评语","标题\n 批注者 :答案","正文\t 批注内容：答案"):
+            self.assertIsNotNone(mod.INLINE_COMMENT.search(snippet))
+            (self.root/"A.txt").write_text(COMMON+"\n"+snippet+"\n"+UNIQUE,encoding="utf-8")
+            self.assertEqual(self.run_case()["documents"][0]["blocks"],0)
+
+    def test_visibility_toggle(self):
+        self.m["bids"][0]["file"]="A.docx"
+        for value in ("0","false","off"):
+            with zipfile.ZipFile(self.root/"A.docx","w") as f:
+                f.writestr("word/document.xml",f'<w:document xmlns:w="{mod.W[1:-1]}"><w:body><w:p>'
+                    f'<w:r><w:t>{COMMON}</w:t></w:r><w:r><w:rPr><w:vanish w:val="{value}"/>'
+                    f'</w:rPr><w:t>补字</w:t></w:r></w:p></w:body></w:document>')
+            item=self.run_case()["pairs"][0]["matches"][0]
+            self.assertEqual(item["type"],"near")
+            self.assertEqual(item["left"]["baseline_matches"],[])
+            self.assertEqual(item["left"]["occurrences"][0]["text"],COMMON+"补字")
+
+    def test_long_text_coverage(self):
+        for name in ("A","B"):
+            (self.root/(name+".txt")).write_text("0123456789"*200+name,encoding="utf8")
+        result=self.run_case()
+        self.assertEqual(result["pairs"][0]["state"],"部分比对")
+        self.assertIn("2000",str(result["documents"][0]["warnings"]))
+
 if __name__ == "__main__":
     unittest.main()
