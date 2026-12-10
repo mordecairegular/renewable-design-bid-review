@@ -58,6 +58,40 @@ class CompareTests(unittest.TestCase):
         issue = next(m for m in self.run_case()["pairs"][0]["matches"] if m["left"]["occurrences"][0]["text"] == UNIQUE)
         self.assertEqual(issue["left"]["baseline_matches"], [])
 
+    def test_explicit_pairs_keep_order_and_do_not_infer_third_pair(self):
+        self.m["pairs"] = [["C", "B"], ["A", "B"]]
+        report = self.run_case()
+        self.assertEqual(report["expected_pairs"], 2)
+        self.assertEqual([(p["left"], p["right"]) for p in report["pairs"]],
+                         [("C", "B"), ("A", "B")])
+        self.assertEqual(report["baseline_state"], "已提取文本")
+        self.assertTrue(report["pairs"][1]["matches"])
+
+    def test_only_selected_subjects_and_declared_baselines_are_opened(self):
+        from unittest.mock import patch
+        self.m["pairs"] = [["A", "B"]]
+        self.m["bids"][0]["line_ranges"] = [[2, 2]]
+        self.m["bids"][2]["line_ranges"] = [[5, 5]]  # Not an input to this comparison.
+        (self.root / "C.txt").write_text("不在本轮范围", encoding="utf-8")
+        with patch.object(mod, "read_one", wraps=mod.read_one) as reader:
+            report = self.run_case()
+        self.assertEqual([call.args[2].name for call in reader.call_args_list],
+                         ["A.txt", "B.txt", "T.md"])
+        self.assertEqual([d["file"] for d in report["documents"]], ["A.txt", "B.txt", "T.md"])
+        self.assertEqual(report["expected_pairs"], 1)
+        self.assertEqual(report["pairs"][0]["matches"][0]["left"]["occurrences"],
+                         [{"loc": "L2", "text": UNIQUE}])
+
+    def test_reject_invalid_pair_plan_before_opening_any_document(self):
+        from unittest.mock import patch
+        for plan in (None, [], "A-B", [["A"]], [["A","B","C"]], [["A",None]], [["A","Z"]],
+                     [["A","T"]], [["A","A"]], [["A","B"],["A","B"]], [["A","B"],["B","A"]]):
+            with self.subTest(plan=plan), patch.object(mod, "read_one") as reader:
+                self.m["pairs"] = plan
+                with self.assertRaisesRegex(ValueError, "pairs"):
+                    self.run_case()
+                reader.assert_not_called()
+
     def test_near_retains_difference_and_side_specific_baseline(self):
         (self.root/"B.txt").write_text(COMMON.replace("合同","协议"), encoding="utf-8")
         found = self.run_case()["pairs"][0]["matches"][0]
@@ -100,6 +134,67 @@ class CompareTests(unittest.TestCase):
         self.m["bids"][0]["pages"] = "3-4"
         with self.assertRaises(ValueError):
             self.run_case()
+
+    def test_scoped_txt_tracks_original_lines_and_excludes_other_text(self):
+        outside = "仅供其余章节使用且禁止导出的共同备注"
+        for party in "AB":
+            (self.root / f"{party}.txt").write_bytes(
+                ("\ufeff" + "\r\n".join([outside, COMMON, "", outside, UNIQUE, COMMON]))
+                .encode("utf-8"))
+        for d in self.m["bids"][:2]:
+            d["line_ranges"] = [[2, 3], [5, 5]]
+        self.m["baselines"] = [{"id": "T", "file": "T.txt", "line_ranges": [[3, 3]]}]
+        (self.root / "T.txt").write_text("\n".join([UNIQUE, outside, COMMON]), encoding="utf-8")
+        report = self.run_case()
+        self.assertNotIn(outside, json.dumps(report, ensure_ascii=False))
+        self.assertEqual(report["documents"][0]["blocks"], 2)
+        self.assertIsNone(report["documents"][0]["sha256"])
+        self.assertIsNone(report["pairs"][0]["same_file_bytes"])
+        pair = report["pairs"][0]
+        matches = {m["left"]["occurrences"][0]["text"]: m for m in pair["matches"]}
+        self.assertEqual(set(matches), {COMMON, UNIQUE})
+        for side in ("left", "right"):
+            self.assertEqual(matches[COMMON][side]["occurrences"], [{"loc": "L2", "text": COMMON}])
+            self.assertEqual(matches[COMMON][side]["baseline_matches"][0]["occurrences"],
+                             [{"loc": "L3", "text": COMMON}])
+            self.assertEqual(matches[UNIQUE][side]["occurrences"][0]["loc"], "L5")
+            self.assertEqual(matches[UNIQUE][side]["baseline_matches"], [])
+            self.assertEqual(matches[UNIQUE][side]["baseline_fragments"], [])
+
+    def test_line_ranges_reject_invalid_shapes_numbers_and_order(self):
+        for ranges in (None, [], "3-4", [2], [[1, True]], [[1, 2.0]], [[0, 1]],
+                       [[2, 1]], [[1, 2], [2, 3]], [[3, 3], [1, 1]]):
+            with self.subTest(ranges=ranges), self.assertRaises(mod.LineRangeError):
+                self.m["bids"][0]["line_ranges"] = ranges
+                self.run_case()
+
+    def test_line_ranges_disallow_other_formats_for_bids_and_baselines(self):
+        for spec in [self.m["bids"][0], self.m["baselines"][0]]:
+            spec["line_ranges"] = [[1, 1]]
+            original_file = spec["file"]
+            for ext in (".md", ".pdf", ".docx"):
+                spec["file"] = "input" + ext
+                with self.subTest(ext=ext), self.assertRaises(mod.LineRangeError):
+                    self.run_case()
+            spec["file"] = original_file
+            del spec["line_ranges"]
+
+    def test_line_ranges_beyond_eof_abort_cli_without_report(self):
+        self.m["baselines"] = [{"id": "T", "file": "T.txt", "line_ranges": [[1, 1], [3, 3]]}]
+        (self.root / "T.txt").write_text(COMMON + "\n", encoding="utf-8")
+        out = self.root / "bad.json"
+        result = subprocess.run([sys.executable, "-B", str(SCRIPT), str(self.manifest()),
+                                 "--out", str(out)], capture_output=True)
+        self.assertEqual(result.returncode, 2)
+        self.assertFalse(out.exists())
+
+    def test_inline_comment_before_selection_blocks_unmarked_continuation(self):
+        self.m["bids"][0]["line_ranges"] = [[2, 2]]
+        (self.root / "A.txt").write_text("批注：旧答案\n" + UNIQUE, encoding="utf-8")
+        report = self.run_case()
+        self.assertEqual(report["documents"][0]["blocks"], 0)
+        self.assertEqual(report["pairs"][0]["matches"], [])
+        self.assertNotIn("旧答案", json.dumps(report, ensure_ascii=False))
 
     def test_duplicate_bytes_not_independent_assumption(self):
         (self.root/"B.txt").write_bytes((self.root/"A.txt").read_bytes())

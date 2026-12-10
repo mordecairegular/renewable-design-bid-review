@@ -49,7 +49,7 @@ def verify():
                         "补证定位错误")
     result=unittest.TextTestRunner(verbosity=1).run(
         unittest.defaultTestLoader.discover(str(ROOT/"tests")))
-    require(result.wasSuccessful() and result.testsRun>=49,"回归未完整通过")
+    require(result.wasSuccessful() and result.testsRun>=63,"回归未完整通过")
     print("完成：%d 项通过，%d 项跳过；两轮共 6 次配对。"%(result.testsRun-len(result.skipped),len(result.skipped)))
     if result.skipped:
         print("未运行：",result.skipped)

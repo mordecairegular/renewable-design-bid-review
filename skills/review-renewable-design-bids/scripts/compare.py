@@ -118,6 +118,43 @@ def extract(data, ext, warnings):
         raise ValueError("仅支持 UTF-8 TXT/MD、DOCX 和文本 PDF")
 
 
+class LineRangeError(ValueError):
+    """A range that cannot be honored invalidates the manifest."""
+
+
+def check_line_ranges(ranges, extension):
+    if extension != ".txt":
+        raise LineRangeError("line_ranges 仅支持 UTF-8 TXT")
+    if not isinstance(ranges, list) or not ranges:
+        raise LineRangeError("line_ranges 须为非空的起止行号数组")
+    previous_end = 0
+    for pair in ranges:
+        if (not isinstance(pair, list) or len(pair) != 2
+                or any(type(n) is not int for n in pair)):
+            raise LineRangeError("每段须为两个整数，如 [3, 5]")
+        start, end = pair
+        if not previous_end < start <= end:
+            raise LineRangeError("行号从 1 起，各段须升序且不得重叠")
+        previous_end = end
+
+
+def scoped_text(data, ranges, warnings):
+    try:
+        lines = data.decode("utf-8-sig").splitlines()
+    except UnicodeDecodeError as exc:
+        raise ValueError("TXT 不能按 UTF-8 解码") from exc
+    last_line = ranges[-1][1]
+    if last_line > len(lines):
+        raise LineRangeError("line_ranges 超出 TXT 实际行数")
+    # An inline note might continue into a selected line with no end marker.
+    if any(INLINE_COMMENT.search(lines[i]) for i in range(last_line)):
+        warnings.append("所选行或之前存在疑似内联批注，无法区分续行。请提供清洁正文")
+        return
+    for start, end in ranges:
+        for n in range(start, end + 1):
+            yield f"L{n}", lines[n - 1]
+
+
 def check(manifest, root):
     for k in ("lot", "scope"):
         if not isinstance(manifest.get(k), str) or not manifest[k].strip():
@@ -131,9 +168,9 @@ def check(manifest, root):
         for d in docs:
             key = "party" if role == "bid" else "id"
             keys = {key, "file"} | ({"version"} if role == "bid" else set())
-            if not isinstance(d, dict) or set(d) != keys or any(
+            if not isinstance(d, dict) or set(d) - {"line_ranges"} != keys or any(
                     not isinstance(d[k], str) or not d[k].strip() for k in keys):
-                raise ValueError(f"{role} 只接受非空字段 {sorted(keys)}，请将所选范围另存为摘录")
+                raise ValueError(f"{role} 需要非空字段 {sorted(keys)}，TXT 可另填 line_ranges")
             name = "".join(normal(unicodedata.normalize("NFKC", d[key])).casefold().split())
             if not name or any(unicodedata.category(c) == "Cf" for c in name):
                 raise ValueError("标识为空或含不可见格式字符")
@@ -141,6 +178,8 @@ def check(manifest, root):
                 raise ValueError("标识重复。同一主体一次只对照一个版本")
             seen.add(name)
             rel = Path(d["file"])
+            if "line_ranges" in d:
+                check_line_ranges(d["line_ranges"], rel.suffix.lower())
             if rel.anchor or ".." in rel.parts or ":" in str(rel) or str(rel).startswith("\\"):
                 raise ValueError("文件应为清单目录下的相对路径")
             path = (root / rel).resolve()
@@ -168,8 +207,12 @@ def read_one(role, d, path):
             raw = fp.read(MAX_BYTES + 1)
         if len(raw) > MAX_BYTES:
             raise ValueError("文件超过 25 MiB，请缩小范围")
-        result["sha256"] = hashlib.sha256(raw).hexdigest()
-        for loc, source in extract(raw, path.suffix.lower(), result["warnings"]):
+        if "line_ranges" in d:
+            blocks = scoped_text(raw, d["line_ranges"], result["warnings"])
+        else:
+            result["sha256"] = hashlib.sha256(raw).hexdigest()
+            blocks = extract(raw, path.suffix.lower(), result["warnings"])
+        for loc, source in blocks:
             if INLINE_COMMENT.search(source):
                 # Text exports can have multi-line review notes inline. The end is unknowable.
                 groups.clear()
@@ -186,6 +229,8 @@ def read_one(role, d, path):
             result["blocks"] += 1
         if not groups:
             result["warnings"].append("无可比较文本")
+    except LineRangeError:
+        raise
     except Exception as exc:
         result["warnings"].append(str(exc) if isinstance(exc, ValueError) else type(exc).__name__)
     long_count = sum(len(v) for k,v in groups.items() if len(k)>MAX_LEN)
@@ -288,25 +333,53 @@ def fragment_finder(base, report):
     return find
 
 
+def selected_pairs(requested, parties):
+    if not isinstance(requested, list) or not requested:
+        raise ValueError("pairs 须列出至少一组投标主体")
+    seen = set()
+    for pair in requested:
+        if (not isinstance(pair, list) or len(pair) != 2
+                or any(not isinstance(p, str) or p not in parties for p in pair)):
+            raise ValueError("pairs 每项须列出两个与 bids.party 完全一致的标识")
+        left, right = pair
+        if left == right:
+            raise ValueError("pairs 不接受同一主体自比")
+        key = frozenset(pair)
+        if key in seen:
+            raise ValueError("pairs 存在重复或反向重复的组合")
+        seen.add(key)
+    return requested
+
+
 def execute(manifest_path, output_path=None):
     root = manifest_path.resolve().parent
     m = json.loads(manifest_path.read_text(encoding="utf-8-sig"), object_pairs_hook=unique_keys)
-    if not isinstance(m, dict) or set(m) - {"lot", "scope", "bids", "baselines"}:
-        raise ValueError("清单只接受 lot、scope、bids、baselines，脚本不会按关键词或页码裁剪")
+    if not isinstance(m, dict) or set(m) - {"lot", "scope", "bids", "baselines", "pairs"}:
+        raise ValueError("清单只接受 lot、scope、bids、baselines、pairs，脚本不会按关键词或页码裁剪")
     specs = check(m, root)
     inputs = {p for _,_,p in specs}
     if manifest_path.resolve() in inputs or (output_path is not None and output_path.resolve() in inputs):
         raise ValueError("清单和输出文件均不得与输入重名，包括尚未提供的文件")
-    rows = [read_one(*spec) for spec in specs]
+    parties = [d["party"] for role, d, _ in specs if role == "bid"]
+    if "pairs" in m:
+        plan = selected_pairs(m["pairs"], set(parties))
+        expected_pairs = len(plan)
+        active = {name for pair in plan for name in pair}
+    else:
+        plan = combinations(parties, 2)
+        expected_pairs = len(parties) * (len(parties) - 1) // 2
+        active = set(parties)
+    rows = [read_one(role, d, path) for role, d, path in specs
+            if role == "baseline" or d["party"] in active]
     docs = [r for r, _ in rows]
-    bids = [(r, g, grams(g)) for r, g in rows if r["role"] == "bid"]
+    bids = {r["party"]: (r, g, grams(g)) for r, g in rows if r["role"] == "bid"}
     base = [(r, g) for r, g in rows if r["role"] == "baseline"]
     base_state = ("未提供" if not base else "未读" if not any(g for _,g in base)
                   else "部分提取" if any(r["state"] != "已提取文本" for r,g in base)
                   else "已提取文本")
     report = {"lot": m["lot"], "scope": m["scope"], "documents": docs,
               "baseline_state": base_state, "pairs": [], "fragment_warnings": [],
-              "expected_pairs": len(bids)*(len(bids)-1)//2,
+              "expected_pairs": expected_pairs,
               "method": {"near_min": NEAR_MIN, "near_max": MAX_LEN, "dice_min": DICE_MIN,
                          "near_cap_per_pair": MAX_NEAR, "blocks_per_doc": MAX_BLOCKS,
                          "fragment_min": MIN_FRAGMENT, "fragment_max": MAX_LEN,
@@ -318,9 +391,14 @@ def execute(manifest_path, output_path=None):
                 "baseline_fragments": fragments(key),
                 "baseline_matches": [{"id": r["id"], "occurrences": g[key]}
                                      for r,g in base if key in g]}
-    for (ra,a,ga),(rb,b,gb) in combinations(bids, 2):
+    if "pairs" in m:
+        report["pair_selection"] = "清单指定组合"
+    for left, right in plan:
+        ra, a, ga = bids[left]
+        rb, b, gb = bids[right]
         pair = {"left": ra["party"], "right": rb["party"], "state": "不可比",
-                "same_file_bytes": bool(ra["sha256"] and ra["sha256"] == rb["sha256"]),
+                "same_file_bytes": (None if "line_ranges" in ra or "line_ranges" in rb
+                                    else bool(ra["sha256"] and ra["sha256"] == rb["sha256"])),
                 "matches": [], "warnings": [], "near_count": None}
         report["pairs"].append(pair)
         if not a or not b:
