@@ -1,0 +1,4 @@
+interface:
+  display_name: "新能源设计咨询技术标雷同与串通线索审查"
+  short_description: "按指定范围比对多份技术标，追溯工程共同来源，核查异常一致和串通线索"
+  default_prompt: "请用 $review-renewable-design-bids 帮我判断这些技术标片段哪些相同点值得追查，先弄清文件关系和我的审查目的。"

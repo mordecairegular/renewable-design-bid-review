@@ -1,0 +1,31 @@
+{
+  "lot": "风电设计服务示范标段 A（虚构）",
+  "scope": "限定三家工作稿中测风数据处置说明，不含人员、报价或递交信息",
+  "bids": [
+    {
+      "party": "A",
+      "version": "v2-讨论稿",
+      "file": "A.txt"
+    },
+    {
+      "party": "B",
+      "version": "v1-初稿",
+      "file": "B.txt"
+    },
+    {
+      "party": "C",
+      "version": "v3-摘录",
+      "file": "C.txt"
+    }
+  ],
+  "baselines": [
+    {
+      "id": "T",
+      "file": "T.txt"
+    },
+    {
+      "id": "Q",
+      "file": "Q.txt"
+    }
+  ]
+}
